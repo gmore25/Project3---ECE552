@@ -16,7 +16,7 @@ module cache_line_reader (
 );
     // internal state machine for memory reading:
     // does 4 word read and sends high output on o_done when finished
-    localparam IDLE = 2'd0, ISSUE = 2'd1, WAIT_DATA = 2'd2;
+    localparam IDLE = 2'd0, ISSUE = 2'd1, WAIT_DATA = 2'd2, DONE = 2'd3;
     reg [1:0] state;
 
     assign o_mem_addr = {i_line_addr, o_word_index, 2'b00};
@@ -47,6 +47,7 @@ module cache_line_reader (
                         state <= ISSUE;
                     end
                 end
+                default : state <= IDLE;
             endcase
         end
     end

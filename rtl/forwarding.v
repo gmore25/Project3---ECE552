@@ -24,7 +24,9 @@ module forwarding (
     output wire [31:0] rs2_out
 );
     // TODO: have signal consolidation into a mem_wb signal that's reused in wb?
-    wire mem_wen = mem_valid && !mem_trap && mem_rewrite && (mem_rd != 5'd0);
+    // Loads are excluded: in MEM their ALU value is the address, not the data.
+    wire mem_wen = mem_valid && !mem_trap && mem_rewrite && !mem_mread &&
+                   (mem_rd != 5'd0);
     wire forward_rs1_mem;
     wire forward_rs2_mem;
     wire forward_rs1_wb;

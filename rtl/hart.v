@@ -150,8 +150,8 @@ module hart #(
     wire [31:0] core_imem_addr;
     wire core_imem_ren;
     wire core_imem_ready;
-    reg core_imem_valid;
-    reg [31:0] core_imem_rdata;
+    wire core_imem_valid;
+    wire [31:0] core_imem_rdata;
     wire ic_busy;
     wire [31:0] ic_rdata;
     reg ic_pending;
@@ -179,29 +179,73 @@ module hart #(
         .o_res_rdata(ic_rdata)
     );
 
+    // Deliver cache hits without an extra registered adapter cycle.
+    // A pending miss completes when the cache returns to its idle state.
+    assign core_imem_valid = !i_rst && !ic_busy && (ic_request || ic_pending);
+    assign core_imem_rdata = ic_rdata;
+
     always @(posedge i_clk) begin
         if (i_rst) begin
             ic_pending <= 1'b0;
-            core_imem_valid <= 1'b0;
-            core_imem_rdata <= 32'b0;
-        end else begin
-            core_imem_valid <= 1'b0;
-            if (ic_request) begin
-                if (ic_busy) begin
-                    ic_pending <= 1'b1;
-                end else begin
-                    core_imem_rdata <= ic_rdata;
-                    core_imem_valid <= 1'b1;
-                end
-            end else if (ic_pending && !ic_busy) begin
-                core_imem_rdata <= ic_rdata;
-                core_imem_valid <= 1'b1;
-                ic_pending <= 1'b0;
-            end
+        end else if (ic_request && ic_busy) begin
+            ic_pending <= 1'b1;
+        end else if (ic_pending && !ic_busy) begin
+            ic_pending <= 1'b0;
         end
     end
 
-    // Data memory remains directly connected for the I-cache-only checkpoint.
+    // Project 7 data-cache integration.
+    // The core holds its MEM-stage request (address, mask, data, ren/wen)
+    // until it sees core_dmem_valid. This adapter turns that into the cache's
+    // single-cycle request + busy protocol, exactly like the I-cache adapter.
+    wire [31:0] core_dmem_addr;
+    wire [31:0] core_dmem_wdata;
+    wire [ 3:0] core_dmem_mask;
+    wire core_dmem_ren;
+    wire core_dmem_wen;
+    wire core_dmem_valid;
+    wire dc_busy;
+    wire [31:0] dc_rdata;
+    reg dc_pending;
+
+    wire dc_ren = core_dmem_ren && !dc_pending;
+    wire dc_wen = core_dmem_wen && !dc_pending;
+
+    cache u_dcache (
+        .i_clk(i_clk), .i_rst(i_rst),
+        .i_mem_ready(i_dmem_ready),
+        .o_mem_addr(o_dmem_addr),
+        .o_mem_ren(o_dmem_ren),
+        .o_mem_wen(o_dmem_wen),
+        .o_mem_wdata(o_dmem_wdata),
+        .i_mem_rdata(i_dmem_rdata),
+        .i_mem_valid(i_dmem_valid),
+        .o_busy(dc_busy),
+        .i_req_addr(core_dmem_addr),
+        .i_req_ren(dc_ren),
+        .i_req_wen(dc_wen),
+        .i_req_mask(core_dmem_mask),
+        .i_req_wdata(core_dmem_wdata),
+        .o_res_rdata(dc_rdata)
+    );
+
+    // The cache always talks to memory in whole (already merged) words.
+    assign o_dmem_mask = 4'b1111;
+
+    // Hits complete in the same cycle; misses complete when busy falls.
+    assign core_dmem_valid = !i_rst && !dc_busy &&
+                             (dc_ren || dc_wen || dc_pending);
+
+    always @(posedge i_clk) begin
+        if (i_rst) begin
+            dc_pending <= 1'b0;
+        end else if ((dc_ren || dc_wen) && dc_busy) begin
+            dc_pending <= 1'b1;
+        end else if (dc_pending && !dc_busy) begin
+            dc_pending <= 1'b0;
+        end
+    end
+
     hart_core #(.RESET_ADDR(RESET_ADDR)) u_core (
         .i_clk(i_clk),
         .i_rst(i_rst),
@@ -210,14 +254,14 @@ module hart #(
         .o_imem_ren(core_imem_ren),
         .i_imem_valid(core_imem_valid),
         .i_imem_rdata(core_imem_rdata),
-        .o_dmem_addr(o_dmem_addr),
-        .o_dmem_ren(o_dmem_ren),
-        .o_dmem_wen(o_dmem_wen),
-        .o_dmem_wdata(o_dmem_wdata),
-        .o_dmem_mask(o_dmem_mask),
-        .i_dmem_rdata(i_dmem_rdata),
-        .i_dmem_ready(i_dmem_ready),
-        .i_dmem_valid(i_dmem_valid),
+        .o_dmem_addr(core_dmem_addr),
+        .o_dmem_ren(core_dmem_ren),
+        .o_dmem_wen(core_dmem_wen),
+        .o_dmem_wdata(core_dmem_wdata),
+        .o_dmem_mask(core_dmem_mask),
+        .i_dmem_rdata(dc_rdata),
+        .i_dmem_ready(1'b1),
+        .i_dmem_valid(core_dmem_valid),
         .o_retire_valid(o_retire_valid),
         .o_retire_inst(o_retire_inst),
         .o_retire_trap(o_retire_trap),
@@ -387,17 +431,26 @@ module hart_core #(
     localparam [31:0] NOP = 32'h00000013;
     reg [31:0] pc;
     wire [31:0] pc_plus4 = pc + 32'd4;
-    assign o_imem_raddr = pc;
     reg fetch_pending;
     // Conservative one-instruction-at-a-time pipeline. No outstanding
     // instruction request can be invalidated by a branch redirect.
     wire pipeline_empty;
-    assign o_imem_ren = !i_rst && !fetch_pending && pipeline_empty && i_imem_ready;
-    wire fetch_response = fetch_pending && i_imem_valid;
+    reg if_valid;
+    // One outstanding fetch; the IF slot must be free before issuing.
+    // A branch redirect may leave an obsolete response outstanding.
+    reg [31:0] fetch_pc;
+    assign o_imem_raddr = fetch_pending ? fetch_pc : pc;
+    reg fetch_discard;
+    wire redirect;
+    wire mem_can_accept;
+    wire id_can_advance;
+    wire fetch_slot_free = !if_valid || id_can_advance;
+    assign o_imem_ren = !i_rst && !fetch_pending && fetch_slot_free &&
+                        !redirect && i_imem_ready;
+    wire fetch_response = (fetch_pending || o_imem_ren) && i_imem_valid;
 
     // PC & INSTRUCTION FETCH
     // IF/ID holds the fetched instruction until the next stage can accept it.
-    reg if_valid;
     reg [31:0] if_instr, if_pc;
     wire [31:0] if_pc4 = if_pc + 32'd4;
 
@@ -564,7 +617,7 @@ module hart_core #(
         : ex_pc + ex_imm;
 
     // Avoid flushing when a valid hop targets the sequential instruction.
-    wire redirect = ex_valid && is_hop && (hop_pc != ex_pc4);
+    assign redirect = ex_valid && mem_can_accept && is_hop && (hop_pc != ex_pc4);
 
     // pass thru next pc choice to MEM (for bookkeeping it should be stored PC+4 not new one).
     wire [31:0] ex_nextpc = is_hop ? hop_pc : ex_pc4;
@@ -592,56 +645,82 @@ module hart_core #(
     assign o_dmem_addr = mem_addr;
     assign o_dmem_mask = mem_mask;
     assign o_dmem_wdata = mem_wdata;
-    // Memory protocol: 0=request, 1=wait for load / issue store fence,
-    // 2=wait for fence read. The fence read ensures a previous store has
-    // actually committed before we retire it (writes have no valid response).
-    reg [1:0] mem_phase;
-    reg [31:0] mem_read_word;
+    // Memory protocol (data cache): hold ren/wen and the request fields for
+    // as long as the access sits in MEM. i_dmem_valid means "this access is
+    // done this cycle" for both loads and stores (same cycle on a hit, when
+    // the cache drops busy on a miss). No store fence: the write-through
+    // cache keeps loads and stores in order.
     wire mem_access = mem_valid && !mem_trap && (mem_mread || mem_mwrite);
-    wire mem_request = mem_access && (mem_phase == 0) && i_dmem_ready;
-    wire fence_request = mem_access && mem_mwrite &&
-                         (mem_phase == 1) && i_dmem_ready;
-    assign o_dmem_ren = (mem_request && mem_mread) || fence_request;
-    assign o_dmem_wen = mem_request && mem_mwrite;
-    wire mem_done = mem_valid && (!mem_access ||
-                    ((mem_mread && mem_phase == 1 && i_dmem_valid) ||
-                     (mem_mwrite && mem_phase == 2 && i_dmem_valid)));
-    wire [31:0] completed_read_word = (mem_mread && i_dmem_valid)
-                                      ? i_dmem_rdata : mem_read_word;
+    assign o_dmem_ren = mem_access && mem_mread;
+    assign o_dmem_wen = mem_access && mem_mwrite;
+    wire mem_done = mem_valid && (!mem_access || i_dmem_valid);
+    wire [31:0] completed_read_word = i_dmem_rdata;
     load_formatter u_load (
         .funct3(mem_funct3), .i_data(completed_read_word),
         .dmem_mask(mem_mask), .o_data(mem_load)
     );
 
-    // Serialized pipeline controller: each instruction moves through IF,
+    // Stage backpressure and conservative RAW interlocks.
+    // Forwarding is already implemented in EX, but stalling until a pending
+    // producer reaches WB also handles loads without speculative operands.
+    wire id_uses_rs1 = (opcode == 7'b0110011 || opcode == 7'b0010011 ||
+                        opcode == 7'b0000011 || opcode == 7'b0100011 ||
+                        opcode == 7'b1100011 || opcode == 7'b1100111);
+    wire id_uses_rs2 = (opcode == 7'b0110011 || opcode == 7'b0100011 ||
+                        opcode == 7'b1100011);
+    wire raw_ex = ex_valid && ex_rewrite && (ex_rd != 0) &&
+                  ((id_uses_rs1 && rs1 == ex_rd) ||
+                   (id_uses_rs2 && rs2 == ex_rd));
+    wire raw_mem = mem_valid && mem_rewrite && (mem_rd != 0) &&
+                   ((id_uses_rs1 && rs1 == mem_rd) ||
+                    (id_uses_rs2 && rs2 == mem_rd));
+    // ALU dependencies are forwarded from MEM/WB. Loads still require
+    // interlocks because their value is unavailable in MEM forwarding.
+    wire id_blocked = (raw_ex && ex_mread) || (raw_mem && mem_mread);
+    assign mem_can_accept = !mem_valid || mem_done;
+    wire ex_can_advance = ex_valid && mem_can_accept;
+    wire ex_can_accept = !ex_valid || ex_can_advance;
+    assign id_can_advance = if_valid && ex_can_accept && !id_blocked && !redirect;
+
+    // Overlapped pipeline controller: each instruction moves through IF,
     // EX, MEM and WB; memory operations hold MEM until completion.
     always @(posedge i_clk) begin
         if (i_rst) begin
             pc <= RESET_ADDR;
             fetch_pending <= 1'b0;
+            fetch_pc <= RESET_ADDR;
+            fetch_discard <= 1'b0;
             if_valid <= 1'b0;
             if_instr <= NOP;
             if_pc <= 32'd0;
             ex_valid <= 1'b0;
             mem_valid <= 1'b0;
             wb_valid <= 1'b0;
-            mem_phase <= 2'd0;
-            mem_read_word <= 32'd0;
         end else begin
             wb_valid <= 1'b0; // retirement is a one-cycle pulse
 
-            if (o_imem_ren)
+            if (o_imem_ren) begin
                 fetch_pending <= 1'b1;
-            if (fetch_response) begin
-                fetch_pending <= 1'b0;
-                if_valid <= 1'b1;
-                if_pc <= pc;
-                if_instr <= i_imem_rdata;
+                fetch_pc <= pc;
                 pc <= pc_plus4;
             end
-
-            if (if_valid) begin
+            if (fetch_response) begin
+                fetch_pending <= 1'b0;
+                fetch_discard <= 1'b0;
+                if (!fetch_discard && !redirect) begin
+                    if_valid <= 1'b1;
+                    if_pc <= fetch_pending ? fetch_pc : pc;
+                    if_instr <= i_imem_rdata;
+                end
+            end
+            if (redirect && ex_can_advance) begin
+                pc <= hop_pc;
                 if_valid <= 1'b0;
+                if (fetch_pending && !fetch_response) fetch_discard <= 1'b1;
+            end
+
+            if (id_can_advance) begin
+               // if_valid <= 1'b0;
                 ex_valid <= 1'b1;
                 // Instruction address and immediate.
                 ex_pc <= if_pc;
@@ -680,12 +759,18 @@ module hart_core #(
                 ex_halt <= instr == 32'h00100073;
             end
 
-            if (ex_valid) begin
+            // FIX (factorial): while EX is stalled behind a slow MEM access,
+            // keep capturing forwarded operands. A producer in WB is only
+            // visible for one cycle, so without this EX falls back to the
+            // stale register value it read in ID.
+            if (ex_valid && !ex_can_advance) begin
+                ex_rs1data <= ex_rs1_forwarded;
+                ex_rs2data <= ex_rs2_forwarded;
+            end
+
+            if (ex_can_advance) begin
                 ex_valid <= 1'b0;
                 mem_valid <= 1'b1;
-                mem_phase <= 2'd0;
-                if (redirect)
-                    pc <= hop_pc;
             mem_pc <= ex_pc; 
             mem_pc4 <= ex_pc4;
             mem_inst <= ex_inst;
@@ -715,13 +800,6 @@ module hart_core #(
             end
 
             if (mem_valid) begin
-                if (mem_request) begin
-                    mem_phase <= 2'd1;
-                end else if (fence_request) begin
-                    mem_phase <= 2'd2;
-                end
-                if (mem_mread && mem_phase == 1 && i_dmem_valid)
-                    mem_read_word <= i_dmem_rdata;
                 if (mem_done) begin
                     mem_valid <= 1'b0;
                     wb_valid <= 1'b1;
@@ -755,6 +833,15 @@ module hart_core #(
             wb_dwdata <= mem_wdata;
                 end
             end
+            // A newly decoded instruction replaces an advancing EX instruction.
+            if (id_can_advance) if_valid <= 1'b0;
+
+            if (fetch_response && !fetch_discard && !redirect) if_valid <= 1'b1;
+
+            if (id_can_advance) ex_valid <= 1'b1;
+            
+            // A newly executed instruction replaces a retiring MEM instruction.
+            if (ex_can_advance) mem_valid <= 1'b1;
         end
     end
 

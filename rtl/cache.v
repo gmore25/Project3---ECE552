@@ -79,8 +79,8 @@ module cache (
     localparam W = 2;             // 2 way set associative, NMRU
     localparam T = 32 - O - S;    // 23 bit tag
     localparam D = (1 << O) >> 2; // 4 words per line
-    localparam IDLE=3'd0, REFILL_REQ=3'd1, REFILL_WAIT=3'd2,
-               WRITE_UPDATE=3'd3, STORE_REQ=3'd4, COMPLETE=3'd5;
+    localparam IDLE=3'd0, REFILL_REQ=2'd1, REFILL_WAIT=3'd2,
+               WRITE_UPDATE=3'd3, WAIT_DRAIN=3'd4, WAIT_QUEUE=3'd5;
     reg [2:0] state;
     // The following memory arrays model the cache structure. As this is
     // an internal implementation detail, you are *free* to modify these
@@ -126,8 +126,22 @@ module cache (
     reg [31:0] saved_addr, saved_wdata;
     reg [3:0] saved_mask;
     reg saved_way, saved_write;
-    reg [1:0] refill_word;
-    reg [31:0] store_word;
+    reg [1:0] refill_word;   // next word to RECEIVE during a refill
+    reg [2:0] issue_count;   // words REQUESTED so far during a refill (0..4)
+    // Four-entry write-through queue: write hits finish in one cycle.
+    // The queue is drained before a refill to preserve memory ordering.
+    reg [31:0] write_addr [0:3];
+    reg [31:0] write_data [0:3];
+    reg [1:0] write_head, write_tail;
+    reg [2:0] write_count;
+    wire write_full = (write_count == 3'd4);
+    wire write_pending = (write_count != 3'd0);
+    wire draining = (state == IDLE || state == WAIT_DRAIN || state == WAIT_QUEUE);
+    wire write_pop = !i_rst && draining && write_pending && i_mem_ready;
+    wire write_hit_push = !i_rst && state == IDLE && i_req_wen && hit && !write_full;
+    wire write_miss_push = !i_rst && (state == WRITE_UPDATE || state == WAIT_QUEUE) && !write_full;
+    wire write_push = write_hit_push || write_miss_push;
+    wire [31:0] push_addr = write_hit_push ? i_req_addr : saved_addr;
     wire [S-1:0] saved_set = saved_addr[O+S-1:O];
     wire [T-1:0] saved_tag = saved_addr[31:O+S];
     wire [1:0] saved_word = saved_addr[3:2];
@@ -139,21 +153,45 @@ module cache (
                                (saved_wdata & saved_mask32);
     wire [31:0] hit_merged_word = (hit_word & ~req_mask32) |
                                    (i_req_wdata & req_mask32);
+    wire [31:0] push_data = write_hit_push ? hit_merged_word : merged_word;
 
     // On a read hit the response is combinational. During/after a miss,
     // the CPU holds the address and mask stable until o_busy falls.
     assign o_res_rdata = hit_word & req_mask32;
     assign o_busy = !i_rst && ((state == IDLE) ?
-                    (request && (!hit || i_req_wen)) : (state != COMPLETE));
+                    (request && (!hit || (i_req_wen && write_full))) : 1'b1);
 
     // Memory commands are held asserted until the ready handshake.
-    assign o_mem_ren = !i_rst && (state == REFILL_REQ);
-    assign o_mem_wen = !i_rst && (state == STORE_REQ);
-    assign o_mem_addr = (state == REFILL_REQ || state == REFILL_WAIT) ?
-                        {saved_addr[31:4], refill_word, 2'b00} : saved_addr;
-    assign o_mem_wdata = store_word;
+    // Pipelined refill: request the 4 words of the line back-to-back,
+    // whenever memory is ready, instead of waiting for each word to return
+    // before asking for the next. Responses come back in order and are
+    // counted separately with refill_word. If memory only accepts one read
+    // at a time it simply holds i_mem_ready low, and this degrades to the
+    // old one-word-at-a-time behaviour.
+    assign o_mem_ren = !i_rst && (state == REFILL_REQ) && !issue_count[2];
+    assign o_mem_wen = !i_rst && draining && write_pending;
+    assign o_mem_addr = (state == REFILL_REQ) ?
+                        {saved_addr[31:4], issue_count[1:0], 2'b00} :
+                        (write_pending ? write_addr[write_head] : saved_addr);
+    assign o_mem_wdata = write_data[write_head];
 
-    integer k;
+    always @(posedge i_clk) begin
+        if (i_rst) begin
+            write_head <= 2'b0;
+            write_tail <= 2'b0;
+            write_count <= 3'b0;
+        end else begin
+            if (write_push) begin
+                write_addr[write_tail] <= push_addr;
+                write_data[write_tail] <= push_data;
+                write_tail <= write_tail + 2'd1;
+            end
+            if (write_pop) write_head <= write_head + 2'd1;
+            if (write_push && !write_pop) write_count <= write_count + 3'd1;
+            else if (!write_push && write_pop) write_count <= write_count - 3'd1;
+        end
+    end
+
     always @(posedge i_clk) begin
         if (i_rst) begin
             state <= IDLE;
@@ -163,11 +201,41 @@ module cache (
             saved_way <= 1'b0;
             saved_write <= 1'b0;
             refill_word <= 2'b0;
-            store_word <= 32'b0;
-            for (k=0; k<DEPTH; k=k+1) begin
-                valid[k] <= 2'b00;
-                lru[k] <= 1'b0;
-            end
+            issue_count <= 3'b0;
+
+            // Reset the valid and NMRU bits for all 32 sets.
+            valid[0] <= 2'b00; lru[0] <= 1'b0;
+            valid[1] <= 2'b00; lru[1] <= 1'b0;
+            valid[2] <= 2'b00; lru[2] <= 1'b0;
+            valid[3] <= 2'b00; lru[3] <= 1'b0;
+            valid[4] <= 2'b00; lru[4] <= 1'b0;
+            valid[5] <= 2'b00; lru[5] <= 1'b0;
+            valid[6] <= 2'b00; lru[6] <= 1'b0;
+            valid[7] <= 2'b00; lru[7] <= 1'b0;
+            valid[8] <= 2'b00; lru[8] <= 1'b0;
+            valid[9] <= 2'b00; lru[9] <= 1'b0;
+            valid[10] <= 2'b00; lru[10] <= 1'b0;
+            valid[11] <= 2'b00; lru[11] <= 1'b0;
+            valid[12] <= 2'b00; lru[12] <= 1'b0;
+            valid[13] <= 2'b00; lru[13] <= 1'b0;
+            valid[14] <= 2'b00; lru[14] <= 1'b0;
+            valid[15] <= 2'b00; lru[15] <= 1'b0;
+            valid[16] <= 2'b00; lru[16] <= 1'b0;
+            valid[17] <= 2'b00; lru[17] <= 1'b0;
+            valid[18] <= 2'b00; lru[18] <= 1'b0;
+            valid[19] <= 2'b00; lru[19] <= 1'b0;
+            valid[20] <= 2'b00; lru[20] <= 1'b0;
+            valid[21] <= 2'b00; lru[21] <= 1'b0;
+            valid[22] <= 2'b00; lru[22] <= 1'b0;
+            valid[23] <= 2'b00; lru[23] <= 1'b0;
+            valid[24] <= 2'b00; lru[24] <= 1'b0;
+            valid[25] <= 2'b00; lru[25] <= 1'b0;
+            valid[26] <= 2'b00; lru[26] <= 1'b0;
+            valid[27] <= 2'b00; lru[27] <= 1'b0;
+            valid[28] <= 2'b00; lru[28] <= 1'b0;
+            valid[29] <= 2'b00; lru[29] <= 1'b0;
+            valid[30] <= 2'b00; lru[30] <= 1'b0;
+            valid[31] <= 2'b00; lru[31] <= 1'b0;
         end else begin
             case (state)
                 // if miss: start fetch and move to REFILL_REQ state
@@ -175,6 +243,13 @@ module cache (
                 IDLE: begin
                     if (request) begin
                         if (hit) begin
+                            if (i_req_wen && write_full) begin
+                                saved_addr <= i_req_addr;
+                                saved_wdata <= i_req_wdata;
+                                saved_mask <= i_req_mask;
+                                saved_way <= hit1;
+                                state <= WAIT_QUEUE;
+                            end else begin
                             lru[req_set] <= hit0 ? 1'b1 : 1'b0;
                             if (i_req_wen) begin
                                 saved_addr <= i_req_addr;
@@ -182,12 +257,12 @@ module cache (
                                 saved_mask <= i_req_mask;
                                 saved_way <= hit1;
                                 saved_write <= 1'b1;
-                                store_word <= hit_merged_word;
                                 if (hit1)
                                     datas1[req_set][req_word] <= hit_merged_word;
                                 else
                                     datas0[req_set][req_word] <= hit_merged_word;
-                                state <= STORE_REQ;
+
+                            end
                             end
                         end else begin
                             saved_addr <= i_req_addr;
@@ -196,45 +271,53 @@ module cache (
                             saved_write <= i_req_wen;
                             saved_way <= victim;
                             refill_word <= 2'b00;
+                            issue_count <= 3'b000;
                             valid[req_set][victim] <= 1'b0;
-                            state <= REFILL_REQ;
+                            state <= write_pending ? WAIT_DRAIN : REFILL_REQ;
                         end
                     end
                 end
-                // Request one word of the missing cache line.
-                // Wait for memory to accept the read request.
-                REFILL_REQ: if (i_mem_ready) state <= REFILL_WAIT;
-                // Fetch cache line word by word; store each received word.
-                // Once done, update line metadata and choose read/write path.
-                REFILL_WAIT: if (i_mem_valid) begin
-                    if (saved_way)
-                        datas1[saved_set][refill_word] <= i_mem_rdata;
-                    else
-                        datas0[saved_set][refill_word] <= i_mem_rdata;
-                    if (refill_word == 2'd3) begin
-                        if (saved_way) tags1[saved_set] <= saved_tag;
-                        else tags0[saved_set] <= saved_tag;
-                        valid[saved_set][saved_way] <= 1'b1;
-                        lru[saved_set] <= !saved_way;
-                        state <= saved_write ? WRITE_UPDATE : COMPLETE;
-                    end else begin
-                        refill_word <= refill_word + 2'd1;
-                        state <= REFILL_REQ;
-                    end
-                end
-                // write to correct way at correct word, merging byte mask
-                WRITE_UPDATE: begin
-                    store_word <= merged_word;
+                // Delayed hit write when the write queue was full.
+                WAIT_QUEUE: if (!write_full) begin
                     if (saved_way)
                         datas1[saved_set][saved_word] <= merged_word;
                     else
                         datas0[saved_set][saved_word] <= merged_word;
-                    state <= STORE_REQ;
+                    lru[saved_set] <= !saved_way;
+                    state <= IDLE;
                 end
-                // write to cache and memory (write-through): once accepted,
-                // move to COMPLETE state.
-                STORE_REQ: if (i_mem_ready) state <= COMPLETE;
-                COMPLETE: state <= IDLE;
+                // Wait until earlier write-throughs have reached memory.
+                WAIT_DRAIN: if (!write_pending) state <= REFILL_REQ;
+                // Refill: issue word requests whenever memory accepts them,
+                // and store responses as they arrive (in order).
+                // Once all 4 are in, update line metadata and finish.
+                REFILL_REQ: begin
+                    if (o_mem_ren && i_mem_ready)
+                        issue_count <= issue_count + 3'd1;
+                    if (i_mem_valid) begin
+                        if (saved_way)
+                            datas1[saved_set][refill_word] <= i_mem_rdata;
+                        else
+                            datas0[saved_set][refill_word] <= i_mem_rdata;
+                        if (refill_word == 2'd3) begin
+                            if (saved_way) tags1[saved_set] <= saved_tag;
+                            else tags0[saved_set] <= saved_tag;
+                            valid[saved_set][saved_way] <= 1'b1;
+                            lru[saved_set] <= !saved_way;
+                            state <= saved_write ? WRITE_UPDATE : IDLE;
+                        end else begin
+                            refill_word <= refill_word + 2'd1;
+                        end
+                    end
+                end
+                // write to correct way at correct word, merging byte mask
+                WRITE_UPDATE: if (!write_full) begin
+                    if (saved_way)
+                        datas1[saved_set][saved_word] <= merged_word;
+                    else
+                        datas0[saved_set][saved_word] <= merged_word;
+                    state <= IDLE;
+                end
                 default: state <= IDLE;
             endcase
         end
