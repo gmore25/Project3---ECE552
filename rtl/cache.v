@@ -72,7 +72,6 @@ module cache (
     // same values are used (and consistent with the project specification).
     //
     // 32 sets * 2 ways per set * 16 bytes per way = 1K cache
-    // ** and / are course-rules-banned; use shift-based constant expressions.
     localparam O = 4;             // 4 bit offset => 16 byte cache line
     localparam S = 5;             // 5 bit set index => 32 sets
     localparam DEPTH = 1 << S;    // 32 sets
