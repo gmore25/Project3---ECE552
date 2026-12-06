@@ -1,0 +1,27 @@
+01add                  4.107438   
+02addi                 4.040000   
+03and                  4.161290   
+04andi                 4.162791   
+05lui                  4.520000   
+06memory               4.191489   
+07or                   4.062500   
+08ori                  4.351351   
+09sll                  4.087248   
+10slli                 4.111111   
+11slt                  4.034483   
+12slti                 4.116279   
+13sltiu                4.116279   
+14sltu                 4.034483   
+15sra                  4.023810   
+16srai                 4.098039   
+17srl                  4.061728   
+18srli                 4.076923   
+19sub                  4.087719   
+20xor                  4.111111   
+21xori                 4.263158   
+exhaustive_nobranch    4.767442   
+factorial_2            3.800000   
+factorial_5            2.445255   
+p8bench                1.922597    PASS
+ras_test               2.027418    PASS
+sort                   1.702194   

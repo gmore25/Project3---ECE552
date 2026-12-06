@@ -1,0 +1,27 @@
+01add                  3.388430    SAME
+02addi                 3.350000    SAME
+03and                  3.483871    SAME
+04andi                 3.534884    SAME
+05lui                  3.920000    SAME
+06memory               3.425532    SAME
+07or                   3.406250    SAME
+08ori                  3.702703    SAME
+09sll                  3.362416    SAME
+10slli                 3.411111    SAME
+11slt                  3.336207    SAME
+12slti                 3.418605    SAME
+13sltiu                3.418605    SAME
+14sltu                 3.336207    SAME
+15sra                  3.309524    SAME
+16srai                 3.392157    SAME
+17srl                  3.339506    SAME
+18srli                 3.384615    SAME
+19sub                  3.377193    SAME
+20xor                  3.444444    SAME
+21xori                 3.631579    SAME
+exhaustive_nobranch    3.813953    SAME
+factorial_2            3.440000    SAME
+factorial_5            2.007299    SAME
+p8bench                1.195660    PASS SAME
+ras_test               1.237288    PASS SAME
+sort                   1.260188    SAME
